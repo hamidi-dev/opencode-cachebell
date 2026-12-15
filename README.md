@@ -12,7 +12,7 @@ For OpenCode 2, add to `plugins` in `~/.config/opencode/opencode.json`, keeping 
 
 ```json
 {
-  "plugins": ["opencode-cachebell@0.6.0"]
+  "plugins": ["opencode-cachebell@0.7.0"]
 }
 ```
 
@@ -42,7 +42,7 @@ To choose a sound, replace the plugin entry with:
 
 ```json
 {
-  "plugins": [{ "package": "opencode-cachebell@0.6.0", "options": { "sound": "sheep-close" } }]
+  "plugins": [{ "package": "opencode-cachebell@0.7.0", "options": { "sound": "sheep-close" } }]
 }
 ```
 
@@ -51,7 +51,7 @@ Use `"pulse"`, `"chime"`, `"knock"`, `"sheep-field"`, `"sheep-close"`,
 `"sheep"` remains an alias for `"sheep-field"`. Restart after changes.
 
 On OpenCode 1, use the tuple form:
-`"plugin": [["opencode-cachebell@0.6.0", { "sound": "sheep-close" }]]`.
+`"plugin": [["opencode-cachebell@0.7.0", { "sound": "sheep-close" }]]`.
 
 Sheep Field is an excerpt of a [public-domain recording by earthcalling](https://commons.wikimedia.org/wiki/File:Sheep_bleating.ogg).
 Sheep Close is a [CC0 recording by TheKingOfGeeks360](https://freesound.org/people/TheKingOfGeeks360/sounds/803460/),
