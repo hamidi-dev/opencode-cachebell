@@ -442,7 +442,8 @@ function stream() {
   };
 }
 
-async function setupV2(t, { config = { sessionScope: "all" }, directory = "/projects/example", get } = {}) {
+async function setupV2(t, { config = { sessionScope: "all" }, directory = "/projects/example", get,
+    generate, models } = {}) {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: NOW });
   t.mock.method(os, "platform", () => "darwin");
   t.mock.method(os, "release", () => "");
@@ -456,6 +457,8 @@ async function setupV2(t, { config = { sessionScope: "all" }, directory = "/proj
 
   const events = stream();
   const hooks = {};
+  const commands = {};
+  const pings = [];
   let methods;
   const cleanup = await plugin.setup({
     options: config,
@@ -465,7 +468,12 @@ async function setupV2(t, { config = { sessionScope: "all" }, directory = "/proj
         id: sessionID, title: "Resumed", location: { directory },
       })),
       hook: async (name, handler) => { hooks[name] = handler; },
+      ...(generate && { generate: async (input) => { pings.push({ ...input, at: Date.now() }); return generate(input); } }),
     },
+    ...(models && { model: { list: async () => ({ data: models }) } }),
+    command: { transform: async (callback) => callback({ add: (definition) => {
+      commands[definition.name] = definition;
+    } }) },
     event: { subscribe: () => events.iterable },
     rpc: { register: async (definition, handlers) => {
       assert.equal(definition, CacheBellRPC);
@@ -488,13 +496,20 @@ async function setupV2(t, { config = { sessionScope: "all" }, directory = "/proj
   const advance = async (ms) => { t.mock.timers.tick(ms); await flush(); };
   const notifications = () => calls.filter((call) => call.command === "osascript");
   const collect = async (sessionIDs = ["root"]) => methods.collect({ sessionIDs });
-  return { calls, logs, emit, request, cached, idle, advance, notifications, collect, cleanup };
+  const keepwarm = async (text = "", sessionID = "root") => {
+    await commands.keepwarm.execute({ sessionID, prompt: { text }, delivery: "steer" });
+    await flush();
+    return (await collect([sessionID])).notices?.map((n) => n.message) ?? [];
+  };
+  return { calls, logs, emit, request, cached, idle, advance, notifications, collect, cleanup,
+    commands, pings, keepwarm };
 }
 
 function setupUI(t, s, { open = ["root"], tabsEnabled = true, route = { type: "session", sessionID: "root" },
     collect = s.collect, sessions = {} } = {}) {
   const state = { open, tabsEnabled, route };
   const requests = [];
+  const toasts = [];
   const cleanup = tui.setup({
     client: { rpc: (definition) => {
       assert.equal(definition, CacheBellRPC);
@@ -506,6 +521,7 @@ function setupUI(t, s, { open = ["root"], tabsEnabled = true, route = { type: "s
     ui: {
       tabs: { enabled: () => state.tabsEnabled, list: () => state.open.map((sessionID) => ({ sessionID })) },
       router: { current: () => state.route },
+      toast: { show: (options) => toasts.push(options) },
     },
     data: { session: {
       get: (id) => sessions[id] || { location: { directory: "/projects/example" } },
@@ -513,7 +529,7 @@ function setupUI(t, s, { open = ["root"], tabsEnabled = true, route = { type: "s
     } },
   });
   t.after(cleanup);
-  return { state, cleanup, requests };
+  return { state, cleanup, requests, toasts };
 }
 
 async function arm(s, model = claude, id = "root") {
@@ -829,4 +845,128 @@ test("OpenCode 2: a rename never adopts a session this instance does not own", a
   await s.idle();
   await s.advance(600_000);
   assert.equal(s.notifications().length, 0);
+});
+
+const warmHit = async () => ({ tokens: { cache: { read: 50_000, write: 0 } } });
+const hourModels = [{ providerID: "anthropic", id: "claude-sonnet-4-6", settings: { cache: { ttl: "1h" } } }];
+
+test("keepwarm pings at 90% of the model's configured cache.ttl and silences the bell", async (t) => {
+  const s = await setupV2(t, { generate: warmHit, models: hourModels });
+  await arm(s);
+  assert.deepEqual(await s.keepwarm(), [`Keepwarm on until ${new Date(NOW + 8 * 3_600_000).toTimeString().slice(0, 5)}, pinging every ~54m`]);
+  await s.advance(54 * 60_000 - 1_000);
+  assert.equal(s.pings.length, 0);
+  await s.advance(1_000);
+  assert.equal(s.pings.length, 1);
+  assert.equal(s.pings[0].sessionID, "root");
+  assert.match(s.pings[0].prompt, /Reply with exactly: OK/);
+  // The ping renews the window, so the next one is 54 minutes after it, not after the request.
+  await s.advance(54 * 60_000 - 1_000);
+  assert.equal(s.pings.length, 1);
+  await s.advance(1_000);
+  assert.equal(s.pings.length, 2);
+  assert.equal(s.notifications().length, 0, "a warm session never rings");
+});
+
+test("keepwarm toggles, takes a duration, and rejects nonsense", async (t) => {
+  const s = await setupV2(t, { generate: warmHit, models: hourModels });
+  await arm(s);
+  assert.match((await s.keepwarm("2h"))[0], /^Keepwarm on until \d\d:\d\d, pinging every ~54m$/);
+  await s.advance(54 * 60_000);
+  assert.deepEqual(await s.keepwarm(), ["Keepwarm off after 1 ping"]);
+  await s.advance(3 * 3_600_000);
+  assert.equal(s.pings.length, 1);
+  assert.match((await s.keepwarm("soon"))[0], /unknown argument "soon"/);
+  assert.deepEqual(await s.keepwarm("off"), ["Keepwarm was not on"]);
+});
+
+test("keepwarm ends after its duration and the bell takes over again", async (t) => {
+  const s = await setupV2(t, { generate: warmHit });
+  await arm(s); // No configured ttl: Claude's 5-minute default, pings every 4.5 minutes.
+  assert.match((await s.keepwarm("10m"))[0], /pinging every ~4m 30s$/);
+  await s.advance(270_000);
+  await s.advance(270_000);
+  assert.equal(s.pings.length, 2);
+  await s.advance(60_000);
+  assert.deepEqual((await s.collect()).notices.map((n) => n.message), ["Keepwarm ended after 10m"]);
+  // The last ping's window closes 5 minutes after it: the bell rings 2 minutes before that.
+  await s.advance(120_000);
+  assert.equal(s.notifications().length, 1);
+  assert.equal(s.pings.length, 2);
+});
+
+test("keepwarm stops when a ping misses the cache", async (t) => {
+  const s = await setupV2(t, { generate: async () => ({ tokens: { cache: { read: 0, write: 80_000 } } }) });
+  await arm(s);
+  await s.keepwarm();
+  await s.advance(270_000);
+  assert.equal(s.pings.length, 1);
+  const { notices } = await s.collect();
+  assert.deepEqual(notices, [{ sessionID: "root", message: "Keepwarm stopped: the ping missed the cache", variant: "warning" }]);
+  await s.advance(3_600_000);
+  assert.equal(s.pings.length, 1);
+});
+
+test("keepwarm waits while busy, restarts from real requests, and arms before the first reply", async (t) => {
+  const s = await setupV2(t, { generate: warmHit });
+  assert.match((await s.keepwarm())[0], /starts after the next reply$/);
+  await s.advance(600_000);
+  assert.equal(s.pings.length, 0);
+  await arm(s);
+  await s.advance(200_000);
+  await s.request(); // A real turn: busy, and a fresh window from now.
+  await s.advance(200_000);
+  assert.equal(s.pings.length, 0, "never pings a busy session");
+  await s.cached();
+  await s.idle();
+  await s.advance(69_000);
+  assert.equal(s.pings.length, 0);
+  await s.advance(1_000);
+  assert.equal(s.pings.length, 1, "4.5 minutes after the real request, not after keepwarm started");
+});
+
+test("a failed ping stops keepwarm and is logged", async (t) => {
+  const s = await setupV2(t, { generate: async () => { throw new Error("offline"); } });
+  await arm(s);
+  await s.keepwarm();
+  await s.advance(270_000);
+  assert.deepEqual((await s.collect()).notices.map((n) => n.variant), ["error"]);
+  assert.match(s.logs.join("\n"), /keepwarm ping failed/);
+  await s.advance(600_000);
+  assert.equal(s.pings.length, 1);
+});
+
+test("a ttlSeconds override beats the model's configured cache.ttl", async (t) => {
+  const s = await setupV2(t, { generate: warmHit, models: hourModels,
+    config: { sessionScope: "all", ttlSeconds: { anthropic: 600 } } });
+  await arm(s);
+  assert.match((await s.keepwarm())[0], /pinging every ~9m$/);
+});
+
+test("the TUI shows keepwarm notices as toasts", async (t) => {
+  const s = await setupV2(t, { generate: warmHit, config: {} });
+  const ui = setupUI(t, s);
+  await arm(s);
+  await s.commands.keepwarm.execute({ sessionID: "root", prompt: { text: "" }, delivery: "steer" });
+  await s.advance(1_000);
+  await s.advance(1_000);
+  assert.equal(ui.toasts.length, 1, "each notice is shown once");
+  assert.equal(ui.toasts[0].title, "CacheBell");
+  assert.equal(ui.toasts[0].sessionID, "root");
+  assert.match(ui.toasts[0].message, /^Keepwarm on until/);
+});
+
+test("turning keepwarm off and on during a ping keeps the new keepwarm running", async (t) => {
+  let release;
+  const s = await setupV2(t, { generate: () => new Promise((resolve) => { release = resolve; }) });
+  await arm(s);
+  await s.keepwarm();
+  await s.advance(270_000);
+  assert.equal(s.pings.length, 1);
+  assert.deepEqual(await s.keepwarm("off"), ["Keepwarm off after 0 pings"]);
+  await s.keepwarm("on");
+  release({ tokens: { cache: { read: 50_000, write: 0 } } });
+  await s.advance(0);
+  await s.advance(270_000);
+  assert.equal(s.pings.length, 2, "the in-flight ping renewed the window and the new keepwarm took over");
 });

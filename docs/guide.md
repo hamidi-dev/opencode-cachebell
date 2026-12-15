@@ -78,15 +78,52 @@ transport-level timestamp.
 model/provider changes, and routing can prevent reuse. OpenAI's 30-minute window
 is a minimum eligibility lifetime for newer models, not an exact eviction time.
 Older OpenAI models have different retention policies. Claude's default lifetime
-is measured from **request start**, and explicit 1-hour caching needs an override.
+is measured from **request start**. On OpenCode 2 the plugin reads each model's
+configured `cache.ttl` (such as `"1h"`); on OpenCode 1, 1-hour caching needs an override.
 Custom endpoints/subscription routes may differ from the providers' public APIs.
 
 If OpenCode or your provider does not report cache usage, the plugin stays silent
 rather than claiming a cache exists. It never sends prompts, changes caching
-options, or generates API charges itself.
+options, or generates API charges itself, unless you turn on `/keepwarm` for a
+session.
 
 References: [OpenAI prompt caching](https://platform.openai.com/docs/guides/prompt-caching)
 and [Anthropic prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching).
+
+## Keepwarm
+
+OpenCode 2 only. Type `/keepwarm` in a session to keep its prompt cache alive
+while you are away. It runs no model turn itself; a toast confirms it.
+
+| Command | Effect |
+| --- | --- |
+| `/keepwarm` | Toggle: on for `keepwarmSeconds` (8 hours), or off |
+| `/keepwarm 2h`, `/keepwarm 45m`, `/keepwarm 90` | On for that long (a bare number is minutes) |
+| `/keepwarm off` | Off, with the number of pings sent |
+
+- While the session sits idle, a ping goes out at **90% of the cache lifetime**,
+  counted from the last real request or ping. With a `"1h"` `cache.ttl` that is
+  every 54 minutes; with Claude's 5-minute default every 4.5 minutes.
+- The ping uses OpenCode's `session.generate`: the session's full context plus
+  a short keep-alive prompt, answered with "OK". It **does not add to the
+  session history**, and its usage counts toward the session's totals.
+- Busy sessions are never pinged; a real request restarts the interval.
+- Keepwarm stops on its own when its time is up, when a ping wrote more cache
+  than it read (the cache was already gone, so pinging would only pay to rebuild
+  it), or when a ping fails. Each stop shows a toast.
+- A warm session gets no bell. Once keepwarm ends, the bell covers the last window.
+- Turned on before the first reply (or after a server restart), it starts with
+  the next reply, since there is no known cache window yet.
+- It keeps running when you close the tab, until its time is up or `/keepwarm off`.
+
+Cost: with Claude, a cache read costs about a tenth of normal input. A
+5-minute cache needs about 13 pings an hour, which is roughly one full cache
+rebuild per hour; a 1-hour cache needs one ping an hour. Short windows are
+worth warming for short breaks, 1-hour caches for long ones.
+
+OpenCode 2 also has built-in warming for **every** session of a model (the
+`warming` setting, or `cache.warming` per model). Keepwarm is the per-session
+alternative; do not enable both for the same model.
 
 ## Configure
 
@@ -135,9 +172,11 @@ On OpenCode 2, use the native object form:
 | --- | --- | --- |
 | `warningSeconds` | `120` | Lead time; positive number. If longer than the TTL, warn as soon as an eligible session becomes idle. |
 | `sound` | `"pulse"` | Bundled `"pulse"`, `"chime"`, `"knock"`, `"sheep-field"`, `"sheep-close"`, `"cat-meow"`, `"rooster-crow"`, `"horse-neigh"`, or `"cow-moo"`. `"sheep"` aliases Sheep Field; `true` uses Pulse; `false` disables sound. |
-| `notification` | `true` | Show the platform notification. Set both booleans to false to disable the plugin. |
+| `notification` | `true` | Show the platform notification. With both booleans false there are no reminders; `/keepwarm` still works on OpenCode 2. |
 | `sessionScope` | `"open"` | OpenCode 2: `"open"` warns only in live TUIs with the session open; `"all"` retains server delivery for all tracked sessions. Ignored on OpenCode 1. |
-| `ttlSeconds` | `{}` | Override TTL by `providerID/modelID`, API model ID, or provider ID, in that precedence order. `0` disables a match. |
+| `ttlSeconds` | `{}` | Override TTL by `providerID/modelID`, API model ID, or provider ID, in that precedence order. `0` disables a match. Beats a model's `cache.ttl`. |
+| `keepwarmSeconds` | `28800` | How long `/keepwarm` without a duration keeps a session warm (8 hours). |
+| `keepwarmPrompt` | keep-alive text | The prompt each ping sends. |
 
 Model detection uses the underlying API model ID when available, so configuration
 aliases work. Environment values override plugin options (the `ttlSeconds` map is

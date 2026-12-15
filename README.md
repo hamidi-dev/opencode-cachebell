@@ -63,7 +63,8 @@ Cow Moo is excerpted from a [CC0 recording by Joseph Sardin](https://bigsoundban
 
 ## Timing
 
-Defaults: **5 minutes for Claude**, **30 minutes for GPT-5.6+**. The clock starts
+Defaults: **5 minutes for Claude**, **30 minutes for GPT-5.6+**. On OpenCode 2,
+a model's configured `cache.ttl` (such as `"1h"`) wins. The clock starts
 with the model request, not when its answer finishes. Other models and custom
 cache durations need an override. These are estimates, not guaranteed cache hits.
 
@@ -78,6 +79,15 @@ Set `"sessionScope": "all"` in the plugin's `options` to retain server-side
 reminders for all tracked sessions, even after closing their tabs or clients.
 The default is `"sessionScope": "open"`. This setting applies to OpenCode 2;
 OpenCode 1 retains its existing process-bound behavior.
+
+## Keep a session warm
+
+On OpenCode 2, type **`/keepwarm`** in a session to keep its cache alive while
+you are away: it sends a tiny keep-alive request at 90% of the cache lifetime,
+without adding anything to the session history. `/keepwarm 2h` sets the length
+(default 8 hours), `/keepwarm off` stops it. It also stops by itself if a ping
+misses the cache. Each keep-alive is a real, cheap request; see
+[Keepwarm](docs/guide.md#keepwarm) for costs.
 
 [Configuration and troubleshooting](docs/guide.md) |
 [npm](https://www.npmjs.com/package/opencode-cachebell) | MIT

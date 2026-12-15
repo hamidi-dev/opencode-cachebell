@@ -30,6 +30,19 @@ export const CacheBellRPC = {
               additionalProperties: false,
             },
           },
+          notices: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                sessionID: { type: "string" },
+                message: { type: "string" },
+                variant: { type: "string", enum: ["info", "warning", "error"] },
+              },
+              required: ["sessionID", "message", "variant"],
+              additionalProperties: false,
+            },
+          },
         },
         required: ["warnings"],
         additionalProperties: false,

@@ -25,9 +25,14 @@ function setup(ctx) {
       }
       await Promise.all([...locations.values()].map(async ({ location, sessionIDs }) => {
         try {
-          const { warnings } = await rpc.collect({ sessionIDs }, {
+          const { warnings, notices = [] } = await rpc.collect({ sessionIDs }, {
             location, signal: controller.signal,
           });
+          for (const notice of notices) {
+            if (controller.signal.aborted) break;
+            ctx.ui.toast?.show({ title: "CacheBell", message: notice.message, variant: notice.variant,
+              sessionID: notice.sessionID });
+          }
           for (const warning of warnings) {
             // A tab may close while the server response is in flight. Never
             // deliver from that stale snapshot, or after plugin/client cleanup.
