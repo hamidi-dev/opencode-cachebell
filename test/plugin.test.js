@@ -496,13 +496,14 @@ async function setupV2(t, { config = { sessionScope: "all" }, directory = "/proj
   const advance = async (ms) => { t.mock.timers.tick(ms); await flush(); };
   const notifications = () => calls.filter((call) => call.command === "osascript");
   const collect = async (sessionIDs = ["root"]) => methods.collect({ sessionIDs });
+  const keepwarmStatus = async (sessionIDs = ["root"]) => methods.keepwarmStatus({ sessionIDs });
   const keepwarm = async (text = "", sessionID = "root") => {
     await commands.keepwarm.execute({ sessionID, prompt: { text }, delivery: "steer" });
     await flush();
     return (await collect([sessionID])).notices?.map((n) => n.message) ?? [];
   };
   return { calls, logs, emit, request, cached, idle, advance, notifications, collect, cleanup,
-    commands, pings, keepwarm };
+    commands, pings, keepwarm, keepwarmStatus };
 }
 
 function setupUI(t, s, { open = ["root"], tabsEnabled = true, route = { type: "session", sessionID: "root" },
@@ -880,6 +881,39 @@ test("keepwarm toggles, takes a duration, and rejects nonsense", async (t) => {
   assert.deepEqual(await s.keepwarm("off"), ["Keepwarm was not on"]);
 });
 
+test("keepwarm status reports the session's state without changing the schedule", async (t) => {
+  const s = await setupV2(t, { generate: warmHit });
+  assert.deepEqual(await s.keepwarm("status"), ["Keepwarm is off"]);
+  await s.keepwarm("10m");
+  assert.match((await s.keepwarm("status"))[0], /10m more .*0 successful pings .*waiting/);
+  await arm(s);
+  assert.deepEqual((await s.collect(["root", "other"])).keepwarm, [{ sessionID: "root", remainingMs: 600_000 }]);
+  assert.equal((await s.collect(["other"])).keepwarm, undefined);
+  assert.match((await s.keepwarm("status"))[0], /next ping in ~4m 30s$/);
+  assert.deepEqual(await s.keepwarm("status", "other"), ["Keepwarm is off"]);
+  assert.equal(s.pings.length, 0, "checking status does not ping");
+  await s.advance(270_000);
+  assert.match((await s.keepwarm("status"))[0], /5m 30s more .*1 successful ping .*next ping in ~4m 30s$/);
+  assert.equal(s.pings.length, 1);
+  await s.advance(270_000);
+  assert.match((await s.keepwarm("status"))[0], /2 successful pings .*ends before the next ping$/);
+  await s.advance(60_000);
+  assert.deepEqual(await s.keepwarm("status"), ["Keepwarm is off"]);
+  assert.equal((await s.collect()).keepwarm, undefined);
+  assert.equal(s.pings.length, 2);
+});
+
+test("the read-only Keepwarm RPC does not consume TUI notices", async (t) => {
+  const s = await setupV2(t, { generate: warmHit, config: {} });
+  await arm(s);
+  await s.commands.keepwarm.execute({ sessionID: "root", prompt: { text: "1m" } });
+  assert.deepEqual(await s.keepwarmStatus(["root", "other"]), [{ sessionID: "root", remainingMs: 60_000 }]);
+  assert.match((await s.collect()).notices[0].message, /Keepwarm on until/);
+  await s.advance(60_000);
+  assert.deepEqual(await s.keepwarmStatus(), []);
+  assert.match((await s.collect()).notices[0].message, /Keepwarm ended/);
+});
+
 test("keepwarm ends after its duration and the bell takes over again", async (t) => {
   const s = await setupV2(t, { generate: warmHit });
   await arm(s); // No configured ttl: Claude's 5-minute default, pings every 4.5 minutes.
@@ -895,6 +929,44 @@ test("keepwarm ends after its duration and the bell takes over again", async (t)
   assert.equal(s.pings.length, 2);
 });
 
+test("the bell can ring after keepwarm expires even before its timer runs", async (t) => {
+  const s = await setupV2(t, { config: { ttlSeconds: { anthropic: 3600 } }, generate: warmHit });
+  await arm(s);
+  await s.keepwarm("40m");
+  t.mock.method(Date, "now", () => NOW + 59 * 60_000);
+  assert.match((await s.collect()).warnings[0].message, /1m 0s cache window remaining/);
+});
+
+test("keepwarm expires and can be toggled back on without a confirmed cache window", async (t) => {
+  const s = await setupV2(t, { generate: warmHit });
+  assert.match((await s.keepwarm("1m"))[0], /starts after the next reply$/);
+  await s.advance(60_000);
+  assert.deepEqual((await s.collect()).notices.map((n) => n.message), ["Keepwarm ended after 1m"]);
+  assert.match((await s.keepwarm())[0], /Keepwarm on until/);
+  assert.equal(s.pings.length, 0);
+});
+
+test("keepwarm expires after a failed turn clears the cache window", async (t) => {
+  const s = await setupV2(t, { generate: warmHit });
+  await arm(s);
+  await s.keepwarm("1m");
+  await s.request();
+  await s.emit("session.execution.failed", { sessionID: "root" });
+  await s.advance(60_000);
+  assert.deepEqual((await s.collect()).notices.map((n) => n.message), ["Keepwarm ended after 1m"]);
+  assert.equal(s.pings.length, 0);
+});
+
+test("a new model request keeps the keepwarm expiry timer armed while busy", async (t) => {
+  const s = await setupV2(t, { generate: warmHit });
+  await arm(s);
+  await s.keepwarm("1m");
+  await s.request();
+  await s.advance(60_000);
+  assert.deepEqual((await s.collect()).notices.map((n) => n.message), ["Keepwarm ended after 1m"]);
+  assert.equal(s.pings.length, 0);
+});
+
 test("keepwarm stops when a ping misses the cache", async (t) => {
   const s = await setupV2(t, { generate: async () => ({ tokens: { cache: { read: 0, write: 80_000 } } }) });
   await arm(s);
@@ -905,6 +977,38 @@ test("keepwarm stops when a ping misses the cache", async (t) => {
   assert.deepEqual(notices, [{ sessionID: "root", message: "Keepwarm stopped: the ping missed the cache", variant: "warning" }]);
   await s.advance(3_600_000);
   assert.equal(s.pings.length, 1);
+});
+
+test("keepwarm stops on zero cache reads even when the provider reports no writes", async (t) => {
+  const s = await setupV2(t, {
+    config: {},
+    generate: async () => ({ tokens: { cache: { read: 0, write: 0 } } }),
+  });
+  await arm(s, gpt);
+  await s.keepwarm();
+  await s.advance(27 * 60_000);
+  const { notices } = await s.collect();
+  assert.match(notices[0].message, /missed the cache/);
+  await s.advance(60_000);
+  assert.equal((await s.collect()).warnings.length, 0, "the old cache window must not ring");
+  await s.advance(29 * 60_000 - 1_000);
+  assert.equal((await s.collect()).warnings.length, 0, "a miss does not create a fresh cache window");
+  assert.equal(s.pings.length, 1);
+});
+
+test("a stale ping miss does not stop keepwarm for a newer turn", async (t) => {
+  let release;
+  const s = await setupV2(t, { generate: () => new Promise((resolve) => { release = resolve; }) });
+  await arm(s);
+  await s.keepwarm();
+  await s.advance(270_000);
+  await arm(s);
+  release({ tokens: { cache: { read: 0, write: 0 } } });
+  await s.advance(0);
+  assert.match((await s.keepwarm("status"))[0], /next ping in ~4m 30s$/);
+  await s.advance(270_000);
+  assert.equal(s.pings.length, 2);
+  release(await warmHit());
 });
 
 test("keepwarm waits while busy, restarts from real requests, and arms before the first reply", async (t) => {
@@ -969,4 +1073,19 @@ test("turning keepwarm off and on during a ping keeps the new keepwarm running",
   await s.advance(0);
   await s.advance(270_000);
   assert.equal(s.pings.length, 2, "the in-flight ping renewed the window and the new keepwarm took over");
+});
+
+test("keepwarm can expire while a ping is still in flight", async (t) => {
+  let release;
+  const s = await setupV2(t, { generate: () => new Promise((resolve) => { release = resolve; }) });
+  await arm(s);
+  await s.keepwarm("5m");
+  await s.advance(270_000);
+  assert.equal(s.pings.length, 1);
+  await s.advance(30_000);
+  assert.deepEqual((await s.collect()).notices.map((n) => n.message), ["Keepwarm ended after 5m"]);
+  release(await warmHit());
+  await s.advance(0);
+  await s.advance(270_000);
+  assert.equal(s.pings.length, 1);
 });

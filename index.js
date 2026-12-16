@@ -59,10 +59,10 @@ function parseTTL(ttl) {
   return match ? Number(match[1]) * UNITS[match[2]] : undefined;
 }
 
-/** `/keepwarm` arguments: nothing toggles, "off" stops, a duration such as "2h", "45m" or "90" (minutes) starts. */
 function parseKeepwarm(text) {
   const arg = (text || "").trim().toLowerCase();
   if (!arg) return { action: "toggle" };
+  if (arg === "status") return { action: "status" };
   if (["off", "stop", "cold"].includes(arg)) return { action: "off" };
   if (["on", "start"].includes(arg)) return { action: "on" };
   const match = arg.match(/^(\d+(?:\.\d+)?)\s*(m|min|mins|minutes?|h|hr|hrs|hours?)?$/);
@@ -82,6 +82,28 @@ function duration(ms) {
 }
 
 const clock = (time) => new Date(time).toTimeString().slice(0, 5);
+
+function nextKeepwarmPing(state, now) {
+  const request = state.request;
+  // Busy sessions refresh the cache themselves; an expired cache has nothing left to keep.
+  if (state.pinging || state.root !== true || state.status !== "idle" ||
+      !request?.confirmed || !(request.ttl > 0) || now >= request.deadline) return Infinity;
+  return request.started + request.ttl * KEEPWARM_SHARE;
+}
+
+function keepwarmStatus(state, now) {
+  const warm = state.warm;
+  if (!warm || now >= warm.until) return "Keepwarm is off";
+
+  const pingAt = nextKeepwarmPing(state, now);
+  let next = "waiting for an idle session with a live cache";
+  if (state.pinging) next = "ping in progress";
+  else if (pingAt < warm.until) next = pingAt <= now ? "next ping due now" : `next ping in ~${duration(pingAt - now)}`;
+  else if (Number.isFinite(pingAt)) next = "ends before the next ping";
+
+  const pings = `${warm.pings} successful ping${warm.pings === 1 ? "" : "s"}`;
+  return `Keepwarm on for ~${duration(warm.until - now)} more · ${pings} · ${next}`;
+}
 
 /**
  * The plugin's state machine, shared by both OpenCode generations.
@@ -114,10 +136,11 @@ function createBell(config, directory, host) {
 
   function claim(state) {
     const request = state?.request;
+    const now = Date.now();
     // A warm session needs no bell: the ping keeps its cache alive.
-    if (disposed || !bell || state?.root !== true || state.status !== "idle" || state.warm ||
+    if (disposed || !bell || state?.root !== true || state.status !== "idle" || state.warm?.until > now ||
         !request?.confirmed || request.notified) return;
-    const remaining = request.deadline - Date.now();
+    const remaining = request.deadline - now;
     if (remaining <= 0 || remaining > config.warningSeconds * 1000) return;
     // Claim synchronously before another client can collect the same warning.
     request.notified = true;
@@ -139,7 +162,7 @@ function createBell(config, directory, host) {
    */
   function keepwarm(state) {
     const warm = state.warm;
-    if (disposed || !warm || state.pinging) return;
+    if (disposed || !warm) return;
     const now = Date.now();
     if (now >= warm.until) {
       state.warm = undefined;
@@ -147,41 +170,37 @@ function createBell(config, directory, host) {
       return;
     }
     const request = state.request;
-    // Busy sessions refresh the cache themselves; an expired cache has nothing left to keep.
-    if (state.root !== true || state.status !== "idle" || !request?.confirmed ||
-        !(request.ttl > 0) || now >= request.started + request.ttl) return;
-    const due = Math.min(request.started + request.ttl * KEEPWARM_SHARE, warm.until);
-    if (now < due) {
-      // Through schedule(), so the bell takes over again once keepwarm ends.
-      state.warmTimer = setTimeout(() => schedule(state), Math.min(due - now, 10_000));
-      state.warmTimer.unref?.();
-      return;
-    }
-    if (due === warm.until) return keepwarm(state);
+    const pingAt = nextKeepwarmPing(state, now);
+    // Always schedule expiration, even without a cache window or during an in-flight ping.
+    const nextCheck = now < pingAt ? Math.min(pingAt, warm.until) : warm.until;
+    const delay = Math.min(nextCheck - now, 10_000);
+    state.warmTimer = setTimeout(() => schedule(state), delay);
+    state.warmTimer.unref?.();
+    if (now < pingAt) return;
     state.pinging = true;
-    const sent = Date.now();
     Promise.resolve(host.ping(state.id)).then((result) => {
       state.pinging = false;
       if (disposed || sessions.get(state.id) !== state) return;
-      const cache = result?.tokens?.cache;
-      if (state.warm !== warm) {
-        // Turned off, or off and on again, while the ping was in flight.
-      } else if (cache && cache.read < cache.write) {
-        // A ping that wrote more than it read rebuilt the cache instead of keeping it.
-        state.warm = undefined;
-        notice(state, "Keepwarm stopped: the ping missed the cache", "warning");
-      } else {
-        warm.pings += 1;
+      const { read = 0, write = 0 } = result?.tokens?.cache ?? {};
+      if (state.request === request && state.warm === warm) {
+        if (read <= 0 || read < write) {
+          state.warm = undefined;
+          notice(state, "Keepwarm stopped: the ping missed the cache", "warning");
+        } else {
+          warm.pings += 1;
+        }
       }
-      // The ping refreshed the cache either way, unless a real request replaced the window meanwhile.
+      // A zero-read, zero-write ping invalidates the old window. Never touch a newer turn's window.
       if (state.request === request) {
-        state.request = { ...request, started: sent, deadline: sent + request.ttl, notified: false };
+        state.request = read > 0 || write > 0
+          ? { ...request, started: now, deadline: now + request.ttl, notified: false }
+          : undefined;
       }
       schedule(state);
     }, () => {
       state.pinging = false;
       if (disposed || sessions.get(state.id) !== state) return;
-      if (state.warm === warm) {
+      if (state.request === request && state.warm === warm) {
         state.warm = undefined;
         notice(state, "Keepwarm stopped: the ping failed", "error");
         host.log("A keepwarm ping failed; keepwarm stopped for this session.");
@@ -255,16 +274,31 @@ function createBell(config, directory, host) {
         return [notice];
       });
     },
-    /** `/keepwarm [duration|off]` for one session. */
+    activeKeepwarm(sessionIDs) {
+      const now = Date.now();
+      return [...new Set(sessionIDs)].flatMap((sessionID) => {
+        const state = sessions.get(sessionID);
+        const warm = state?.warm;
+        if (state?.root !== true || !warm || now >= warm.until) return [];
+        return [{ sessionID, remainingMs: warm.until - now }];
+      });
+    },
+    /** `/keepwarm [status|duration|off]` for one session. */
     keepwarm(sessionID, text) {
       if (disposed || deleted.has(sessionID) || !host.ping) return;
       const state = stateFor(sessionID);
-      lookup(state);
       let { action, ms } = parseKeepwarm(text);
       if (action === "invalid") {
-        notice(state, `Keepwarm: unknown argument "${text.trim()}". Use /keepwarm, /keepwarm 2h or /keepwarm off`, "error");
+        notice(state, `Keepwarm: unknown argument "${text.trim()}". Use /keepwarm, /keepwarm status, /keepwarm 2h or /keepwarm off`, "error");
         return;
       }
+      const now = Date.now();
+      if (action === "status") {
+        notice(state, keepwarmStatus(state, now));
+        return;
+      }
+      lookup(state);
+      if (state.warm?.until <= now) state.warm = undefined;
       if (action === "toggle") action = state.warm ? "off" : "on";
       if (action === "off") {
         const warm = state.warm;
@@ -273,7 +307,6 @@ function createBell(config, directory, host) {
         schedule(state);
         return;
       }
-      const now = Date.now();
       const length = ms ?? config.keepwarmSeconds * 1000;
       state.warm = { since: now, until: now + length, pings: 0 };
       const request = state.request;
@@ -287,7 +320,6 @@ function createBell(config, directory, host) {
     request(sessionID, model) {
       if (disposed || deleted.has(sessionID)) return;
       const state = stateFor(sessionID);
-      cancel(state);
       state.status = "busy";
       const ttl = cacheTTL(model, config);
       // OpenCode 2 also knows the model's configured `cache.ttl`; it arrives a
@@ -301,6 +333,7 @@ function createBell(config, directory, host) {
         model: model.id,
       } : undefined;
       state.request = request;
+      schedule(state);
       lookup(state);
       if (!configured) return;
       Promise.resolve(host.ttl(model)).then((actual) => {
@@ -332,8 +365,8 @@ function createBell(config, directory, host) {
     abandon(sessionID) {
       const state = sessions.get(sessionID);
       if (!state) return;
-      cancel(state);
       state.request = undefined;
+      schedule(state);
     },
     info(sessionID, info) {
       if (disposed || deleted.has(sessionID)) return;
@@ -418,16 +451,22 @@ async function setup(ctx) {
   });
 
   const rpc = await ctx.rpc.register(CacheBellRPC, {
+    keepwarmStatus: async ({ sessionIDs }) => bell.activeKeepwarm(sessionIDs),
     collect: async ({ sessionIDs }) => {
       const notices = bell.notices(sessionIDs);
-      return { warnings: bell.collect(sessionIDs), ...(notices.length ? { notices } : {}) };
+      const keepwarm = bell.activeKeepwarm(sessionIDs);
+      return {
+        warnings: bell.collect(sessionIDs),
+        ...(notices.length ? { notices } : {}),
+        ...(keepwarm.length ? { keepwarm } : {}),
+      };
     },
   });
 
   if (ctx.command?.transform && ctx.session.generate) {
     await ctx.command.transform((editor) => editor.add({
       name: "keepwarm",
-      description: "keep this session's prompt cache warm [duration|off], toggles without one",
+      description: "keep this session's prompt cache warm [status|duration|off], toggles without one",
       execute: async ({ sessionID, prompt }) => bell.keepwarm(sessionID, prompt?.text ?? ""),
     }));
   }

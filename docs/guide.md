@@ -98,9 +98,11 @@ while you are away. It runs no model turn itself; a toast confirms it.
 | Command | Effect |
 | --- | --- |
 | `/keepwarm` | Toggle: on for `keepwarmSeconds` (8 hours), or off |
+| `/keepwarm status` | Show whether it's on, time left, successful pings, and when the next ping is due |
 | `/keepwarm 2h`, `/keepwarm 45m`, `/keepwarm 90` | On for that long (a bare number is minutes) |
 | `/keepwarm off` | Off, with the number of pings sent |
 
+- The TUI session sidebar shows the time left while keepwarm is on.
 - While the session sits idle, a ping goes out at **90% of the cache lifetime**,
   counted from the last real request or ping. With a `"1h"` `cache.ttl` that is
   every 54 minutes; with Claude's 5-minute default every 4.5 minutes.
@@ -108,9 +110,8 @@ while you are away. It runs no model turn itself; a toast confirms it.
   a short keep-alive prompt, answered with "OK". It **does not add to the
   session history**, and its usage counts toward the session's totals.
 - Busy sessions are never pinged; a real request restarts the interval.
-- Keepwarm stops on its own when its time is up, when a ping wrote more cache
-  than it read (the cache was already gone, so pinging would only pay to rebuild
-  it), or when a ping fails. Each stop shows a toast.
+- Keepwarm stops when its time is up, when a ping fails, or when a ping reports
+  no cache reads or more cache writes than reads. Each stop shows a toast.
 - A warm session gets no bell. Once keepwarm ends, the bell covers the last window.
 - Turned on before the first reply (or after a server restart), it starts with
   the next reply, since there is no known cache window yet.

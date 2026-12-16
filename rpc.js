@@ -1,17 +1,34 @@
 // A portable JSON-schema RPC definition (Rpc.define is an identity helper).
 // Keeping it dependency-free also lets OpenCode 1 load the main entrypoint.
+const sessionInput = {
+  type: "object",
+  properties: { sessionIDs: { type: "array", items: { type: "string" } } },
+  required: ["sessionIDs"],
+  additionalProperties: false,
+};
+
+const activeKeepwarm = {
+  type: "array",
+  items: {
+    type: "object",
+    properties: {
+      sessionID: { type: "string" },
+      remainingMs: { type: "number" },
+    },
+    required: ["sessionID", "remainingMs"],
+    additionalProperties: false,
+  },
+};
+
 export const CacheBellRPC = {
   id: "cachebell",
   methods: {
+    keepwarmStatus: {
+      input: sessionInput,
+      output: activeKeepwarm,
+    },
     collect: {
-      input: {
-        type: "object",
-        properties: {
-          sessionIDs: { type: "array", items: { type: "string" } },
-        },
-        required: ["sessionIDs"],
-        additionalProperties: false,
-      },
+      input: sessionInput,
       output: {
         type: "object",
         properties: {
@@ -43,6 +60,7 @@ export const CacheBellRPC = {
               additionalProperties: false,
             },
           },
+          keepwarm: activeKeepwarm,
         },
         required: ["warnings"],
         additionalProperties: false,

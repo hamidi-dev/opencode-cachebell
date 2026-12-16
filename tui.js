@@ -1,7 +1,7 @@
 import { notify } from "./notify.js";
 import { CacheBellRPC } from "./rpc.js";
 
-function setup(ctx) {
+function setup(ctx, updateKeepwarm = () => {}) {
   const rpc = ctx.client.rpc(CacheBellRPC);
   const controller = new AbortController();
   let timer;
@@ -13,6 +13,7 @@ function setup(ctx) {
   };
 
   async function poll() {
+    const activeKeepwarm = new Map();
     try {
       const locations = new Map();
       for (const sessionID of openSessions()) {
@@ -25,9 +26,10 @@ function setup(ctx) {
       }
       await Promise.all([...locations.values()].map(async ({ location, sessionIDs }) => {
         try {
-          const { warnings, notices = [] } = await rpc.collect({ sessionIDs }, {
+          const { warnings, notices = [], keepwarm = [] } = await rpc.collect({ sessionIDs }, {
             location, signal: controller.signal,
           });
+          for (const { sessionID, remainingMs } of keepwarm) activeKeepwarm.set(sessionID, remainingMs);
           for (const notice of notices) {
             if (controller.signal.aborted) break;
             ctx.ui.toast?.show({ title: "CacheBell", message: notice.message, variant: notice.variant,
@@ -51,6 +53,7 @@ function setup(ctx) {
       // UI data may be unavailable during startup or shutdown. Retry while live.
     } finally {
       if (!controller.signal.aborted) {
+        updateKeepwarm(activeKeepwarm);
         timer = setTimeout(() => void poll(), 1_000);
         timer.unref?.();
       }
