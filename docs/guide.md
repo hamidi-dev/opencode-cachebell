@@ -146,7 +146,7 @@ OpenCode versions supporting plugin option tuples can also use:
 ```json
 {
   "plugin": [
-    ["opencode-cachebell@0.7.0", {
+    ["opencode-cachebell@0.8.0", {
       "warningSeconds": 120,
       "ttlSeconds": { "anthropic": 3600 }
     }]
@@ -163,7 +163,7 @@ On OpenCode 2, use the native object form:
 ```json
 {
   "plugins": [{
-    "package": "opencode-cachebell@0.7.0",
+    "package": "opencode-cachebell@0.8.0",
     "options": { "sessionScope": "open", "sound": "sheep-close" }
   }]
 }
