@@ -6,6 +6,10 @@ conversation while the cache is available means paying less for repeated input.
 CacheBell plays a short sound and shows a desktop notification about **two minutes
 beforehand**, while the agent is idle.
 
+![CacheBell warns that Claude’s cache has about two minutes left. Running /keepwarm 2h keeps the session warm.](docs/cachebell.gif)
+
+[Hear the sheep](docs/cachebell.mp4) · 14-second simulation with a sped-up clock.
+
 ## Install
 
 For OpenCode 2, add to `plugins` in `~/.config/opencode/opencode.json`, keeping your other entries:
