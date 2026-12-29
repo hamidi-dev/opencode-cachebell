@@ -2,7 +2,7 @@
   "name": "opencode-cachebell",
   "version": "0.8.0",
   "license": "MIT",
-  "description": "Native sound and desktop reminders before an OpenCode prompt cache window ends",
+  "description": "Sound and desktop reminders before your OpenCode prompt cache expires, plus /keepwarm to keep it alive while you're away",
   "homepage": "https://github.com/hamidi-dev/opencode-cachebell#readme",
   "repository": {
     "type": "git",
